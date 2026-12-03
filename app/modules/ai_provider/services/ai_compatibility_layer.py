@@ -870,16 +870,39 @@ Represent each planned prerequisite with an essential PREREQUISITE path
         feedback = ""
         best_graph: ManipulateGraphResponse | None = None
         best_issues: list[str] | None = None
+        generation_failure_statuses: list[int | None] = []
         for attempt in range(1, GRAPH_CREATION_ATTEMPTS + 1):
-            graph = await call_generation_stage(
-                "creation",
-                create_prompt + feedback,
-            )
-            if not isinstance(graph, ManipulateGraphResponse):
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    detail="The configured agent did not return a graph.",
+            try:
+                graph = await call_generation_stage(
+                    "creation",
+                    create_prompt + feedback,
                 )
+            except HTTPException as exc:
+                if exc.status_code not in {
+                    status.HTTP_502_BAD_GATEWAY,
+                    status.HTTP_504_GATEWAY_TIMEOUT,
+                }:
+                    raise
+                generation_failure_statuses.append(exc.status_code)
+                logger.warning(
+                    "Graph creation attempt %s/%s failed for agent %s.",
+                    attempt,
+                    GRAPH_CREATION_ATTEMPTS,
+                    agent_id,
+                )
+                feedback = (
+                    "\n\nThe previous graph-generation attempt failed. "
+                    "Try again and return a complete graph matching the "
+                    "approved blueprint."
+                )
+                continue
+            if not isinstance(graph, ManipulateGraphResponse):
+                generation_failure_statuses.append(None)
+                feedback = (
+                    "\n\nThe previous response was not a graph. Return the "
+                    "complete graph JSON matching the approved blueprint."
+                )
+                continue
             issues = self._validate_generated_graph(graph, plan)
             if not issues:
                 result = graph.model_dump(mode="json")
@@ -900,11 +923,42 @@ Represent each planned prerequisite with an essential PREREQUISITE path
             )
 
         if best_graph is None or best_issues is None:
+            if generation_failure_statuses and all(
+                failure_status == status.HTTP_504_GATEWAY_TIMEOUT
+                for failure_status in generation_failure_statuses
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                    detail=(
+                        "Graph creation timed out on all "
+                        f"{GRAPH_CREATION_ATTEMPTS} attempts."
+                    ),
+                )
+            if generation_failure_statuses and all(
+                failure_status
+                in {
+                    status.HTTP_502_BAD_GATEWAY,
+                    status.HTTP_504_GATEWAY_TIMEOUT,
+                }
+                for failure_status in generation_failure_statuses
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=(
+                        "Graph creation failed on all "
+                        f"{GRAPH_CREATION_ATTEMPTS} attempts."
+                    ),
+                )
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=(
                     "No app-compatible graph was returned after "
-                    f"{GRAPH_CREATION_ATTEMPTS} quality attempts."
+                    f"{GRAPH_CREATION_ATTEMPTS} creation attempts."
+                    + (
+                        " The AI provider returned no usable graph response."
+                        if generation_failure_statuses
+                        else " All returned graphs were empty or unusable."
+                    )
                 ),
             )
 
@@ -945,6 +999,86 @@ Represent each planned prerequisite with an essential PREREQUISITE path
     def _remove_transitive_prerequisite_edges(
         graph: ManipulateGraphResponse,
     ) -> None:
+        nodes_by_id = {node.node_id: node for node in graph.nodes}
+        container_ids = {
+            node.node_id for node in graph.nodes if node.type.value in {"AREA", "TOPIC"}
+        } | {edge.source_node for edge in graph.edges if edge.type.value == "SUBTOPIC"}
+        valid_edges: list[Any] = []
+        seen_pairs: set[tuple[int, int]] = set()
+        for edge in sorted(
+            graph.edges,
+            key=lambda item: item.type.value != "SUBTOPIC",
+        ):
+            pair = (edge.source_node, edge.target_node)
+            if (
+                edge.source_node not in nodes_by_id
+                or edge.target_node not in nodes_by_id
+                or edge.source_node == edge.target_node
+                or pair in seen_pairs
+                or (
+                    edge.type.value == "PREREQUISITE"
+                    and (
+                        edge.source_node in container_ids
+                        or edge.target_node in container_ids
+                    )
+                )
+            ):
+                continue
+            seen_pairs.add(pair)
+            valid_edges.append(edge)
+        graph.edges = valid_edges
+
+        level_rank = {"foundation": 0, "core": 1, "advanced": 2}
+
+        def find_prerequisite_cycle() -> list[Any] | None:
+            adjacency: dict[int, list[Any]] = {}
+            for edge in graph.edges:
+                if edge.type.value == "PREREQUISITE":
+                    adjacency.setdefault(edge.source_node, []).append(edge)
+            states: dict[int, int] = {}
+            node_path: list[int] = []
+            edge_path: list[Any] = []
+
+            def visit(node_id: int) -> list[Any] | None:
+                states[node_id] = 1
+                node_path.append(node_id)
+                for edge in adjacency.get(node_id, []):
+                    target_state = states.get(edge.target_node, 0)
+                    if target_state == 1:
+                        cycle_start = node_path.index(edge.target_node)
+                        return [*edge_path[cycle_start:], edge]
+                    if target_state == 0:
+                        edge_path.append(edge)
+                        cycle = visit(edge.target_node)
+                        if cycle is not None:
+                            return cycle
+                        edge_path.pop()
+                node_path.pop()
+                states[node_id] = 2
+                return None
+
+            for node_id in nodes_by_id:
+                if states.get(node_id, 0) == 0:
+                    cycle = visit(node_id)
+                    if cycle is not None:
+                        return cycle
+            return None
+
+        while cycle := find_prerequisite_cycle():
+            removed = min(
+                cycle,
+                key=lambda edge: (
+                    edge.weight,
+                    -abs(
+                        level_rank[nodes_by_id[edge.source_node].level]
+                        - level_rank[nodes_by_id[edge.target_node].level]
+                    ),
+                    edge.source_node,
+                    edge.target_node,
+                ),
+            )
+            graph.edges.remove(removed)
+
         for edge in graph.edges.copy():
             if edge.type.value != "PREREQUISITE":
                 continue
