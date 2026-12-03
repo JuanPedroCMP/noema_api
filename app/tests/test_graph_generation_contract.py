@@ -500,7 +500,7 @@ def test_server_graph_pipeline_rejects_fallback_without_usable_nodes():
 
 @pytest.mark.parametrize(
     ("failing_stage", "expected_calls"),
-    [("planning", 1), ("creation", 2)],
+    [("planning", 1), ("creation", 4)],
 )
 def test_server_graph_pipeline_reports_model_failure_stage(
     failing_stage,
@@ -511,7 +511,11 @@ def test_server_graph_pipeline_reports_model_failure_stage(
 
     async def call_ai(**kwargs):
         calls.append(kwargs)
-        if len(calls) == expected_calls:
+        if failing_stage == "planning" and len(calls) == expected_calls:
+            raise RuntimeError("Provider failure details remain server-side.")
+        if kwargs["user_prompt"].startswith("MODE: PLAN"):
+            return _pipeline_blueprint()
+        if failing_stage == "creation":
             raise RuntimeError("Provider failure details remain server-side.")
         return _pipeline_blueprint()
 
@@ -527,6 +531,63 @@ def test_server_graph_pipeline_reports_model_failure_stage(
     assert error.value.status_code == 502
     assert failing_stage in error.value.detail
     assert "Provider failure details" not in error.value.detail
+
+
+def test_server_graph_pipeline_retries_provider_failure_and_keeps_best_candidate():
+    plan = _pipeline_blueprint()
+    candidate = _pipeline_graph(include_coverage=False)
+    provider = AiProvider(db=None, user_token="test-token")
+    create_attempt = 0
+
+    async def call_ai(**kwargs):
+        nonlocal create_attempt
+        if kwargs["user_prompt"].startswith("MODE: PLAN"):
+            return plan
+        create_attempt += 1
+        if create_attempt == 2:
+            raise RuntimeError("Temporary provider failure.")
+        return candidate
+
+    provider.call_ai = call_ai
+    result = asyncio.run(
+        provider.generate_graph_pipeline(
+            user_prompt="MODE: SERVER_CREATE\nLearner request:\nTrain a model.",
+            agent_id=uuid4(),
+        )
+    )
+
+    assert create_attempt == 3
+    assert result["quality_fallback"] is True
+    assert result["graph_title"] == candidate.graph_title
+    assert len(result["nodes"]) == len(candidate.nodes)
+
+
+def test_fallback_repair_breaks_prerequisite_cycles_without_dropping_all_edges():
+    graph = _pipeline_graph()
+    graph.edges.extend(
+        [
+            GraphEdge(
+                source_node=4,
+                target_node=3,
+                type=EdgeType.PREREQUISITE,
+                weight=0.2,
+            ),
+            GraphEdge(
+                source_node=2,
+                target_node=3,
+                type=EdgeType.PREREQUISITE,
+                weight=0.5,
+            ),
+        ]
+    )
+
+    AiProvider._remove_transitive_prerequisite_edges(graph)
+    prerequisites = [edge for edge in graph.edges if edge.type == EdgeType.PREREQUISITE]
+
+    assert len(prerequisites) == 1
+    assert prerequisites[0].source_node == 3
+    assert prerequisites[0].target_node == 4
+    assert prerequisites[0].weight == 1.0
 
 
 def test_server_graph_audit_rejects_duplicate_coverage_text_and_non_finite_weight():
