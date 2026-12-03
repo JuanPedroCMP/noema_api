@@ -45,6 +45,7 @@ def install_package(package):
         output = []
 
         while True:
+            assert process.stdout is not None
             line = process.stdout.readline()
 
             if line:
